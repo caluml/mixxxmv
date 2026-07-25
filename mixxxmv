@@ -18,9 +18,9 @@ def check_mixxx_running():
             print("Error: Mixxx is currently running. Close it for exclusive database access.")
             sys.exit(1)
     except FileNotFoundError:
-        pass  # pgrep not installed on the system
+        pass
     except subprocess.CalledProcessError:
-        pass  # Mixxx is not running
+        pass
 
 def get_default_db_path():
     return os.path.expanduser("~/.mixxx/mixxxdb.sqlite")
@@ -39,16 +39,19 @@ def move_file(cursor, source, dest, auto_confirm):
     else:
         dest_file = dest
 
+    if os.path.exists(dest_file):
+        print(f"Error: Destination '{dest_file}' already exists. Refusing to overwrite.")
+        return False
+
     cursor.execute("SELECT id, location FROM track_locations WHERE location = ?", (source,))
     row = cursor.fetchone()
 
     if not row:
         print(f"Warning: No database entry found for '{source}'.")
         if not auto_confirm and not confirm("Do you still want to move the file on the filesystem?"):
-            print("Cancelled.")
+            print("Operation cancelled.")
             return False
         
-        # Proceed with filesystem move only
         shutil.move(source, dest_file)
         print(f"Moved on filesystem only: {source} -> {dest_file}")
         return True
@@ -77,9 +80,12 @@ def move_directory(cursor, source, dest, auto_confirm):
     else:
         dest_dir = dest
 
+    if os.path.exists(dest_dir):
+        print(f"Error: Destination '{dest_dir}' already exists. Refusing to overwrite.")
+        return False
+
     source_prefix = source + os.sep
     
-    # Extract all tracks to identify matches within the directory tree
     cursor.execute("SELECT id, location FROM track_locations")
     rows = cursor.fetchall()
     
@@ -92,7 +98,7 @@ def move_directory(cursor, source, dest, auto_confirm):
     if not tracks_to_update:
         print(f"Warning: No database entries found within '{source}'.")
         if not auto_confirm and not confirm("Do you still want to move the directory on the filesystem?"):
-            print("Cancelled.")
+            print("Operation cancelled.")
             return False
         
         shutil.move(source, dest_dir)
@@ -107,12 +113,11 @@ def move_directory(cursor, source, dest, auto_confirm):
 
     update_count = 0
     for track_id, old_location in tracks_to_update:
-        # Calculate the new path whilst maintaining the internal directory structure
         rel_path = os.path.relpath(old_location, source)
         new_location = os.path.normpath(os.path.join(dest_dir, rel_path))
         new_filename = os.path.basename(new_location)
         new_directory = os.path.dirname(new_location)
-        
+
         cursor.execute(
             "UPDATE track_locations SET location = ?, filename = ?, directory = ? WHERE id = ?",
             (new_location, new_filename, new_directory, track_id)
@@ -140,11 +145,13 @@ def main():
         print(f"Error: Database not found at '{args.db_path}'.")
         sys.exit(1)
 
-    # Standardise paths immediately to accommodate relative parameters or terminal abstractions
     source_abs = os.path.abspath(args.source)
     dest_abs = os.path.abspath(args.destination)
 
-    # Trigger automatic backup to safeguard against operational failures
+    if source_abs == dest_abs:
+        print("Error: Source and destination are identical.")
+        sys.exit(1)
+
     db_backup = args.db_path + ".bak"
     try:
         shutil.copy2(args.db_path, db_backup)
