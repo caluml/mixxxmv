@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+mixxxmv - Move files and directories whilst updating the Mixxx SQLite database.
+"""
+
+import os
+import sys
+import sqlite3
+import shutil
+import argparse
+import subprocess
+
+def check_mixxx_running():
+    """Ensures exclusive access to the database by checking for running Mixxx processes."""
+    try:
+        output = subprocess.check_output(['pgrep', '-x', 'mixxx'])
+        if output:
+            print("Error: Mixxx is currently running. Close it for exclusive database access.")
+            sys.exit(1)
+    except FileNotFoundError:
+        pass  # pgrep not installed on the system
+    except subprocess.CalledProcessError:
+        pass  # Mixxx is not running
+
+def get_default_db_path():
+    return os.path.expanduser("~/.mixxx/mixxxdb.sqlite")
+
+def confirm(prompt):
+    while True:
+        resp = input(f"{prompt} [y/N]: ").strip().lower()
+        if resp in ('y', 'yes'):
+            return True
+        if resp in ('', 'n', 'no'):
+            return False
+
+def move_file(cursor, source, dest, auto_confirm):
+    if os.path.isdir(dest):
+        dest_file = os.path.join(dest, os.path.basename(source))
+    else:
+        dest_file = dest
+
+    cursor.execute("SELECT id, location FROM track_locations WHERE location = ?", (source,))
+    row = cursor.fetchone()
+
+    if not row:
+        print(f"Warning: No database entry found for '{source}'.")
+        if not auto_confirm and not confirm("Do you still want to move the file on the filesystem?"):
+            print("Cancelled.")
+            return False
+        
+        # Proceed with filesystem move only
+        shutil.move(source, dest_file)
+        print(f"Moved on filesystem only: {source} -> {dest_file}")
+        return True
+
+    track_id = row[0]
+    new_location = dest_file
+    new_filename = os.path.basename(dest_file)
+    new_directory = os.path.dirname(dest_file)
+
+    try:
+        shutil.move(source, dest_file)
+    except Exception as e:
+        print(f"Error moving file: {e}")
+        return False
+
+    cursor.execute(
+        "UPDATE track_locations SET location = ?, filename = ?, directory = ? WHERE id = ?",
+        (new_location, new_filename, new_directory, track_id)
+    )
+    print(f"Moved and updated DB: {source} -> {dest_file}")
+    return True
+
+def move_directory(cursor, source, dest, auto_confirm):
+    if os.path.exists(dest) and os.path.isdir(dest):
+        dest_dir = os.path.join(dest, os.path.basename(source))
+    else:
+        dest_dir = dest
+
+    source_prefix = source + os.sep
+    
+    # Extract all tracks to identify matches within the directory tree
+    cursor.execute("SELECT id, location FROM track_locations")
+    rows = cursor.fetchall()
+    
+    tracks_to_update = []
+    for row in rows:
+        track_id, location = row
+        if location == source or location.startswith(source_prefix):
+            tracks_to_update.append((track_id, location))
+
+    if not tracks_to_update:
+        print(f"Warning: No database entries found within '{source}'.")
+        if not auto_confirm and not confirm("Do you still want to move the directory on the filesystem?"):
+            print("Cancelled.")
+            return False
+        
+        shutil.move(source, dest_dir)
+        print(f"Moved on filesystem only: {source} -> {dest_dir}")
+        return True
+
+    try:
+        shutil.move(source, dest_dir)
+    except Exception as e:
+        print(f"Error moving directory: {e}")
+        return False
+
+    update_count = 0
+    for track_id, old_location in tracks_to_update:
+        # Calculate the new path whilst maintaining the internal directory structure
+        rel_path = os.path.relpath(old_location, source)
+        new_location = os.path.normpath(os.path.join(dest_dir, rel_path))
+        new_filename = os.path.basename(new_location)
+        new_directory = os.path.dirname(new_location)
+        
+        cursor.execute(
+            "UPDATE track_locations SET location = ?, filename = ?, directory = ? WHERE id = ?",
+            (new_location, new_filename, new_directory, track_id)
+        )
+        update_count += 1
+
+    print(f"Moved directory {source} -> {dest_dir} and updated {update_count} database entries.")
+    return True
+
+def main():
+    parser = argparse.ArgumentParser(description="Move files/directories and update the Mixxx database.")
+    parser.add_argument("source", help="Source file or directory")
+    parser.add_argument("destination", help="Destination file or directory")
+    parser.add_argument("--db-path", default=get_default_db_path(), help="Path to mixxxdb.sqlite")
+    parser.add_argument("-y", "--yes", action="store_true", help="Bypass warnings and prompts (useful for loops)")
+    args = parser.parse_args()
+
+    check_mixxx_running()
+
+    if not os.path.exists(args.source):
+        print(f"Error: Source '{args.source}' does not exist.")
+        sys.exit(1)
+
+    if not os.path.exists(args.db_path):
+        print(f"Error: Database not found at '{args.db_path}'.")
+        sys.exit(1)
+
+    # Standardise paths immediately to accommodate relative parameters or terminal abstractions
+    source_abs = os.path.abspath(args.source)
+    dest_abs = os.path.abspath(args.destination)
+
+    # Trigger automatic backup to safeguard against operational failures
+    db_backup = args.db_path + ".bak"
+    try:
+        shutil.copy2(args.db_path, db_backup)
+    except Exception as e:
+        print(f"Error creating database backup: {e}")
+        sys.exit(1)
+
+    try:
+        conn = sqlite3.connect(args.db_path)
+        cursor = conn.cursor()
+    except sqlite3.Error as e:
+        print(f"Database connection error: {e}")
+        sys.exit(1)
+
+    is_dir = os.path.isdir(source_abs)
+    
+    try:
+        if is_dir:
+            success = move_directory(cursor, source_abs, dest_abs, args.yes)
+        else:
+            success = move_file(cursor, source_abs, dest_abs, args.yes)
+        
+        if success:
+            conn.commit()
+        else:
+            conn.rollback()
+    except Exception as e:
+        conn.rollback()
+        print(f"An unexpected error occurred: {e}")
+    finally:
+        conn.close()
+
+if __name__ == "__main__":
+    main()
