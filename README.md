@@ -12,7 +12,15 @@ Copy `mixxxmv` to your `~/bin/` directory and make sure it is executable (`chmod
 Close Mixxx before using it; `mixxxmv` refuses to run while Mixxx is running.
 
 ## Usage
-Use it exactly as you would use `mv -i`:
+**Back up your Mixxx database before using `mixxxmv`.** Close Mixxx and copy the database file:
+
+```sh
+cp ~/.mixxx/mixxxdb.sqlite ~/.mixxx/mixxxdb.sqlite.backup
+```
+
+To restore it, close Mixxx and copy it back.
+
+Then use it exactly as you would use `mv -i`:
 
 ```
 mixxxmv SOURCE DEST
@@ -71,7 +79,7 @@ Each source is moved as one all-or-nothing step:
 
 If even the undo fails, `mixxxmv` stops at once, says what state things are in (including where an overwritten file was parked), and exits with status 2.
 
-`mixxxmv` doesn't back up your database; it relies on these transactions. If you want a backup, copy `mixxxdb.sqlite` yourself while Mixxx is closed.
+`mixxxmv` doesn't back up your database itself; it relies on these transactions. That's why you should back it up yourself first (see [Usage](#usage)).
 
 Exit status (as `mv`): `0` everything moved, `1` some sources were not moved (each was left untouched, including ones you said no to). Plus: `2` needs manual attention, `130` interrupted (the move in progress was undone).
 
