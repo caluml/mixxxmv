@@ -1,188 +1,788 @@
 #!/usr/bin/env python3
 """
-mixxxmv - Move files and directories whilst updating the Mixxx SQLite database.
+mixxxmv - `mv -i` for your Mixxx library.
+
+Moves/renames files and directories exactly the way `mv -i` does, and updates
+the paths stored in the Mixxx library database so cue points, BPM, play
+counts, playlists, crates etc. stay attached to the tracks.
+
+Like `mv -i`, it asks before overwriting an existing destination.  It will not
+overwrite a file that is itself a track in the Mixxx library (that track's cue
+points etc. would be lost), even if you answer yes.
+
+Safety model - every SOURCE argument is handled as one all-or-nothing unit:
+
+  1. Plan:   work out the destination and every DB row that has to change.
+             Refuse anything dubious (DB already has an entry at the
+             destination, directory into itself, ...) before touching anything.
+  2. Update: change the DB rows inside an exclusive transaction and check them.
+  3. Move:   an existing destination being overwritten is first renamed aside
+             (not deleted).  Then rename on disk (or copy + verify when crossing
+             filesystems; the original is only deleted once everything else
+             has succeeded).
+  4. Commit, then re-read the DB through a *fresh* connection and check every
+             changed row and the row count of every table.
+  5. Undo:   if anything in 2-4 fails, the DB is rolled back / reverted, the
+             file is moved back to where it was and an overwritten destination
+             is put back.  If even that fails, mixxxmv stops immediately, says
+             exactly what state things are in, and exits with status 2.
+
+A backup of the database is taken (<db>.bak) before anything is changed.
 """
 
-import os
 import sys
-import sqlite3
-import shutil
+
+if sys.version_info < (3, 7):  # sqlite3 Connection.backup() arrived in 3.7
+    sys.exit("mixxxmv: needs Python 3.7 or newer")
+
+if not sys.platform.startswith("linux"):
+    # On macOS/Windows paths compare case- (and accent-) insensitively and Mixxx
+    # may store them in another form, so tracks would be moved without the DB
+    # being updated.
+    sys.exit(f"mixxxmv: only works on Linux (this is {sys.platform}); "
+             f"elsewhere it could move tracks without updating the Mixxx database")
+
 import argparse
+import contextlib
+import errno
+import os
+import secrets
+import shutil
+import signal
+import sqlite3
+import stat
 import subprocess
+import urllib.parse
+from typing import Dict, List, NamedTuple, Optional
 
-def check_mixxx_running():
-    """Ensures exclusive access to the database by checking for running Mixxx processes."""
+EXIT_OK = 0
+EXIT_FAILED = 1         # at least one source was not moved (and was left untouched)
+EXIT_INCONSISTENT = 2   # an undo failed: disk and DB need manual attention
+EXIT_INTERRUPTED = 130
+
+DB_TIMEOUT = 10  # seconds to wait for a lock on the database
+
+DEFAULT_DB_PATHS = (
+    "~/.mixxx/mixxxdb.sqlite",
+    "~/.var/app/org.mixxx.Mixxx/.mixxx/mixxxdb.sqlite",  # Flatpak
+)
+
+
+class PathColumn(NamedTuple):
+    table: str
+    column: str
+    unique: bool
+
+
+# DB columns holding absolute paths that have to follow a move.
+PATH_COLUMNS = (
+    PathColumn("track_locations", "location", True),     # the tracks themselves
+    PathColumn("directories", "directory", True),        # library root folders
+    PathColumn("library", "coverart_location", False),   # user-chosen cover image files
+)
+
+
+class MoveError(Exception):
+    """This source was not moved; disk and DB are as they were."""
+
+
+class InconsistentState(Exception):
+    """An undo failed: disk and DB may disagree."""
+
+
+class Update(NamedTuple):
+    table: str
+    rowid: int
+    old: Dict[str, str]
+    new: Dict[str, str]
+
+
+class Target(NamedTuple):
+    src: str       # absolute
+    dst: str       # absolute
+    src_arg: str   # as the user typed it (for messages, like mv)
+    shown: str     # destination as mv would show it
+    replace: bool  # dst exists and will be overwritten
+
+
+class Plan(NamedTuple):
+    target: Target
+    updates: List[Update]
+    track_files: List[str]  # new paths of tracks that existed on disk before the move
+
+    @property
+    def src(self):
+        return self.target.src
+
+    @property
+    def dst(self):
+        return self.target.dst
+
+
+class Context(NamedTuple):
+    conn: sqlite3.Connection
+    db_path: str
+    columns: List[PathColumn]
+    aliases: List[tuple]
+    backup_path: str
+
+
+def err(msg):
+    print(f"mixxxmv: {msg}", file=sys.stderr)
+
+
+def mixxx_is_running():
     try:
-        output = subprocess.check_output(['pgrep', '-x', 'mixxx'])
-        if output:
-            print("Error: Mixxx is currently running. Close it for exclusive database access.")
-            sys.exit(1)
-    except FileNotFoundError:
-        pass
-    except subprocess.CalledProcessError:
-        pass
-
-def get_default_db_path():
-    return os.path.expanduser("~/.mixxx/mixxxdb.sqlite")
-
-def confirm(prompt):
-    while True:
-        resp = input(f"{prompt} [y/N]: ").strip().lower()
-        if resp in ('y', 'yes'):
-            return True
-        if resp in ('', 'n', 'no'):
-            return False
-
-def move_file(cursor, source, dest, auto_confirm):
-    if os.path.isdir(dest):
-        dest_file = os.path.join(dest, os.path.basename(source))
-    else:
-        dest_file = dest
-
-    if os.path.exists(dest_file):
-        print(f"Error: Destination '{dest_file}' already exists. Refusing to overwrite.")
+        result = subprocess.run(["pgrep", "-x", "mixxx"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
         return False
+    return result.returncode == 0
 
-    cursor.execute("SELECT id, location FROM track_locations WHERE location = ?", (source,))
-    row = cursor.fetchone()
 
-    if not row:
-        print(f"Warning: No database entry found for '{source}'.")
-        if not auto_confirm and not confirm("Do you still want to move the file on the filesystem?"):
-            print("Operation cancelled.")
-            return False
-        
-        shutil.move(source, dest_file)
-        print(f"Moved on filesystem only: {source} -> {dest_file}")
-        return True
+def default_db_path():
+    candidates = [os.path.expanduser(p) for p in DEFAULT_DB_PATHS]
+    return next((p for p in candidates if os.path.exists(p)), candidates[0])
 
-    track_id = row[0]
-    new_location = dest_file
-    new_filename = os.path.basename(dest_file)
-    new_directory = os.path.dirname(dest_file)
 
+def confirm_overwrite(target):
+    """Ask like mv -i does. Anything not starting with y/Y (including no
+    terminal / end of input) means no."""
+    st = os.lstat(target.dst)
+    if not stat.S_ISLNK(st.st_mode) and not os.access(target.dst, os.W_OK):
+        prompt = (f"mixxxmv: replace '{target.shown}', overriding mode "
+                  f"{stat.S_IMODE(st.st_mode):04o} ({stat.filemode(st.st_mode)[1:]})? ")
+    else:
+        prompt = f"mixxxmv: overwrite '{target.shown}'? "
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
     try:
-        shutil.move(source, dest_file)
-    except Exception as e:
-        print(f"Error moving file: {e}")
-        return False
+        answer = sys.stdin.readline() if sys.stdin else ""
+    except (OSError, ValueError):
+        answer = ""
+    return answer.startswith(("y", "Y"))
 
-    cursor.execute(
-        "UPDATE track_locations SET location = ?, filename = ?, directory = ? WHERE id = ?",
-        (new_location, new_filename, new_directory, track_id)
-    )
-    print(f"Moved and updated DB: {source} -> {dest_file}")
-    return True
 
-def move_directory(cursor, source, dest, auto_confirm):
-    if os.path.exists(dest) and os.path.isdir(dest):
-        dest_dir = os.path.join(dest, os.path.basename(source))
+# --------------------------------------------------------------------------
+# Database helpers
+# --------------------------------------------------------------------------
+
+def q(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def open_db(db_path):
+    # mode=rw: never silently create an empty database.
+    uri = "file:" + urllib.parse.quote(db_path) + "?mode=rw"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=DB_TIMEOUT)
+    conn.execute("PRAGMA synchronous = FULL")  # COMMIT returns only once it is on disk
+    return conn
+
+
+def column_names(conn, table):
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({q(table)})")}
+
+
+def check_database(conn):
+    """Sanity-check the DB; return the path columns present in it."""
+    result = conn.execute("PRAGMA quick_check").fetchone()[0]
+    if result != "ok":
+        raise MoveError(f"database failed its integrity check ({result}); not touching it")
+    if not {"location", "filename", "directory"} <= column_names(conn, "track_locations"):
+        raise MoveError("this does not look like a Mixxx library database (no track_locations table)")
+    return [pc for pc in PATH_COLUMNS if pc.column in column_names(conn, pc.table)]
+
+
+def backup_db(conn, db_path):
+    backup_path = db_path + ".bak"
+    tmp_path = backup_path + ".tmp"
+    if os.path.lexists(tmp_path):
+        os.remove(tmp_path)
+    dest = sqlite3.connect(tmp_path)
+    try:
+        conn.backup(dest)
+    finally:
+        dest.close()
+    os.replace(tmp_path, backup_path)  # never leave a half-written backup behind
+    return backup_path
+
+
+def table_counts(conn):
+    tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {t: conn.execute(f"SELECT COUNT(*) FROM {q(t)}").fetchone()[0] for t in tables}
+
+
+def managed_values(pc, path):
+    """Column values a row should have when its path column holds `path`."""
+    if pc.table == "track_locations":
+        return {"location": path,
+                "filename": os.path.basename(path),
+                "directory": os.path.dirname(path)}
+    return {pc.column: path}
+
+
+def find_rows(conn, pc, base, is_dir):
+    """Rows whose path column is `base` or (for directories) lies beneath it."""
+    cols = list(managed_values(pc, ""))
+    select = f"SELECT rowid, {', '.join(q(c) for c in cols)} FROM {q(pc.table)}"
+    if is_dir:
+        # substr() rather than LIKE: LIKE is case-insensitive and treats % and _ as wildcards.
+        prefix = base.rstrip(os.sep) + os.sep
+        rows = conn.execute(f"{select} WHERE {q(pc.column)} = ? OR substr({q(pc.column)}, 1, ?) = ?",
+                            (base, len(prefix), prefix))
     else:
-        dest_dir = dest
-
-    if os.path.exists(dest_dir):
-        print(f"Error: Destination '{dest_dir}' already exists. Refusing to overwrite.")
-        return False
-
-    source_prefix = source + os.sep
-    
-    cursor.execute("SELECT id, location FROM track_locations")
-    rows = cursor.fetchall()
-    
-    tracks_to_update = []
+        rows = conn.execute(f"{select} WHERE {q(pc.column)} = ?", (base,))
     for row in rows:
-        track_id, location = row
-        if location == source or location.startswith(source_prefix):
-            tracks_to_update.append((track_id, location))
+        yield row[0], dict(zip(cols, row[1:]))
 
-    if not tracks_to_update:
-        print(f"Warning: No database entries found within '{source}'.")
-        if not auto_confirm and not confirm("Do you still want to move the directory on the filesystem?"):
-            print("Operation cancelled.")
-            return False
-        
-        shutil.move(source, dest_dir)
-        print(f"Moved on filesystem only: {source} -> {dest_dir}")
-        return True
 
+def apply_updates(conn, updates, which):
+    for u in updates:
+        values = u.new if which == "new" else u.old
+        assignments = ", ".join(f"{q(c)} = ?" for c in values)
+        cur = conn.execute(f"UPDATE {q(u.table)} SET {assignments} WHERE rowid = ?",
+                           (*values.values(), u.rowid))
+        if cur.rowcount != 1:
+            raise MoveError(f"updating {u.table} row {u.rowid} changed {cur.rowcount} rows")
+
+
+def check_db(conn, updates, which, counts=None):
+    """Return a list of ways the DB differs from what we expect."""
+    problems = []
+    for u in updates:
+        expected = u.old if which == "old" else u.new
+        cols = list(expected)
+        row = conn.execute(f"SELECT {', '.join(q(c) for c in cols)} FROM {q(u.table)} WHERE rowid = ?",
+                           (u.rowid,)).fetchone()
+        if row is None:
+            problems.append(f"{u.table} row {u.rowid} has disappeared")
+        elif dict(zip(cols, row)) != expected:
+            problems.append(f"{u.table} row {u.rowid} is {dict(zip(cols, row))}, expected {expected}")
+    if counts is not None:
+        now = table_counts(conn)
+        if now != counts:
+            changed = {t: (counts.get(t), now.get(t)) for t in set(counts) | set(now)
+                       if counts.get(t) != now.get(t)}
+            problems.append(f"table row counts changed (before, after): {changed}")
+    return problems
+
+
+def check_db_fresh(db_path, updates, which, counts=None):
+    """check_db() through a brand-new connection, i.e. what is really on disk."""
+    conn = open_db(db_path)
     try:
-        shutil.move(source, dest_dir)
-    except Exception as e:
-        print(f"Error moving directory: {e}")
-        return False
-
-    update_count = 0
-    for track_id, old_location in tracks_to_update:
-        rel_path = os.path.relpath(old_location, source)
-        new_location = os.path.normpath(os.path.join(dest_dir, rel_path))
-        new_filename = os.path.basename(new_location)
-        new_directory = os.path.dirname(new_location)
-
-        cursor.execute(
-            "UPDATE track_locations SET location = ?, filename = ?, directory = ? WHERE id = ?",
-            (new_location, new_filename, new_directory, track_id)
-        )
-        update_count += 1
-
-    print(f"Moved directory {source} -> {dest_dir} and updated {update_count} database entries.")
-    return True
-
-def main():
-    parser = argparse.ArgumentParser(description="Move files/directories and update the Mixxx database.")
-    parser.add_argument("source", help="Source file or directory")
-    parser.add_argument("destination", help="Destination file or directory")
-    parser.add_argument("--db-path", default=get_default_db_path(), help="Path to mixxxdb.sqlite")
-    parser.add_argument("-y", "--yes", action="store_true", help="Bypass warnings and prompts (useful for loops)")
-    args = parser.parse_args()
-
-    check_mixxx_running()
-
-    if not os.path.exists(args.source):
-        print(f"Error: Source '{args.source}' does not exist.")
-        sys.exit(1)
-
-    if not os.path.exists(args.db_path):
-        print(f"Error: Database not found at '{args.db_path}'.")
-        sys.exit(1)
-
-    source_abs = os.path.abspath(args.source)
-    dest_abs = os.path.abspath(args.destination)
-
-    if source_abs == dest_abs:
-        print("Error: Source and destination are identical.")
-        sys.exit(1)
-
-    db_backup = args.db_path + ".bak"
-    try:
-        shutil.copy2(args.db_path, db_backup)
-    except Exception as e:
-        print(f"Error creating database backup: {e}")
-        sys.exit(1)
-
-    try:
-        conn = sqlite3.connect(args.db_path)
-        cursor = conn.cursor()
-    except sqlite3.Error as e:
-        print(f"Database connection error: {e}")
-        sys.exit(1)
-
-    is_dir = os.path.isdir(source_abs)
-    
-    try:
-        if is_dir:
-            success = move_directory(cursor, source_abs, dest_abs, args.yes)
-        else:
-            success = move_file(cursor, source_abs, dest_abs, args.yes)
-        
-        if success:
-            conn.commit()
-        else:
-            conn.rollback()
-    except Exception as e:
-        conn.rollback()
-        print(f"An unexpected error occurred: {e}")
+        return check_db(conn, updates, which, counts)
     finally:
         conn.close()
 
+
+def _commit(conn):
+    conn.execute("COMMIT")
+
+
+def rollback(conn):
+    if conn.in_transaction:
+        conn.execute("ROLLBACK")
+
+
+def summarise(problems, limit=5):
+    text = "; ".join(problems[:limit])
+    if len(problems) > limit:
+        text += f"; ... ({len(problems) - limit} more)"
+    return text
+
+
+# --------------------------------------------------------------------------
+# Planning
+# --------------------------------------------------------------------------
+
+def canonical(path):
+    """Resolve symlinks in the parent directories but not in the last component."""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def under(path, base):
+    return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def is_real_dir(path):
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def symlink_aliases(conn, columns):
+    """(real path, symlinked path) pairs for directories the DB knows by a
+    symlinked name, so that a source given by its real path is still found."""
+    dirs = {row[0] for row in conn.execute("SELECT DISTINCT directory FROM track_locations")}
+    if any(pc.table == "directories" for pc in columns):
+        dirs.update(row[0] for row in conn.execute("SELECT directory FROM directories"))
+    aliases = set()
+    for d in dirs:
+        if not isinstance(d, str) or not os.path.isabs(d):
+            continue
+        d = d.rstrip(os.sep)
+        real = os.path.realpath(d)
+        if d and real != d and real != os.sep:
+            aliases.add((real, d))
+    return sorted(aliases)
+
+
+def path_forms(src, dst, aliases):
+    """The (old, new) path prefix pairs under which the DB may know this move."""
+    csrc, cdst = canonical(src), canonical(dst)
+    forms = [(src, dst), (csrc, cdst)]
+    for real, alias in aliases:
+        if under(csrc, real):
+            new = alias + cdst[len(real):] if under(cdst, real) else cdst
+            forms.append((alias + csrc[len(real):], new))
+    return list(dict.fromkeys(forms))
+
+
+def same_inode(a, b):
+    sa, sb = os.lstat(a), os.lstat(b)
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def resolve(src_arg, dest_arg, into_dir, db_path):
+    """Work out the move for one source the way mv does, or raise MoveError
+    (with mv's wording where mv has an equivalent error)."""
+    if not os.path.lexists(src_arg):
+        raise MoveError(f"cannot stat '{src_arg}': No such file or directory")
+    src = os.path.abspath(src_arg)
+    if src == os.sep:
+        raise MoveError("refusing to move '/'")
+
+    if into_dir or os.path.isdir(dest_arg):
+        if not os.path.isdir(dest_arg):
+            if os.path.lexists(dest_arg):
+                raise MoveError(f"target '{dest_arg}' is not a directory")
+            raise MoveError(f"target '{dest_arg}': No such file or directory")
+        name = os.path.basename(src)
+        dst, shown = os.path.join(os.path.abspath(dest_arg), name), os.path.join(dest_arg, name)
+    else:
+        if dest_arg.endswith(os.sep) and not os.path.isdir(src):
+            raise MoveError(f"cannot move '{src_arg}' to '{dest_arg}': Not a directory")
+        dst, shown = os.path.abspath(dest_arg), dest_arg
+
+    exists = os.path.lexists(dst)
+    if exists and (src == dst or same_inode(src, dst)):
+        raise MoveError(f"'{src_arg}' and '{shown}' are the same file")
+    if not os.path.isdir(os.path.dirname(dst)):
+        raise MoveError(f"cannot move '{src_arg}' to '{shown}': No such file or directory")
+    if os.path.isdir(src):
+        for a, b in ((src, dst), (os.path.realpath(src), canonical(dst))):
+            if under(b, a):
+                raise MoveError(f"cannot move '{src_arg}' to a subdirectory of itself, '{shown}'")
+    if under(os.path.realpath(db_path), os.path.realpath(src)):
+        raise MoveError(f"refusing to move '{src_arg}': it contains the Mixxx database")
+
+    if exists:
+        src_dir, dst_dir = is_real_dir(src), is_real_dir(dst)
+        if dst_dir and not src_dir:
+            raise MoveError(f"cannot overwrite directory '{shown}' with non-directory '{src_arg}'")
+        if src_dir and not dst_dir:
+            raise MoveError(f"cannot overwrite non-directory '{shown}' with directory '{src_arg}'")
+        if dst_dir and os.listdir(dst):
+            raise MoveError(f"cannot overwrite '{shown}': Directory not empty")
+    return Target(src, dst, src_arg, shown, exists)
+
+
+def build_plan(conn, ctx, target):
+    src, dst = target.src, target.dst
+    is_dir = os.path.isdir(src)
+    # Mixxx may have stored paths with or without symlinked directories resolved.
+    forms = path_forms(src, dst, ctx.aliases)
+
+    if target.replace and not is_real_dir(dst):
+        track_pc = ctx.columns[0]
+        for form, _ in path_forms(dst, dst, ctx.aliases):
+            for _rowid, _old in find_rows(conn, track_pc, form, False):
+                raise MoveError(f"not overwriting '{target.shown}': it is a track in the Mixxx "
+                                f"library, and its cue points etc. would be lost")
+
+    updates = []
+    for pc in ctx.columns:
+        seen = set()
+        for old_base, new_base in forms:
+            for rowid, old in find_rows(conn, pc, old_base, is_dir):
+                if rowid in seen:
+                    continue
+                seen.add(rowid)
+                new_path = new_base + old[pc.column][len(old_base):]
+                updates.append(Update(pc.table, rowid, old, managed_values(pc, new_path)))
+
+    for pc in ctx.columns:
+        if not pc.unique:
+            continue
+        mine = [u for u in updates if u.table == pc.table]
+        moving = {u.rowid for u in mine}
+        new_paths = [u.new[pc.column] for u in mine]
+        if len(set(new_paths)) != len(new_paths):
+            raise MoveError(f"two {pc.table} entries would end up with the same path")
+        for path in new_paths:
+            row = conn.execute(f"SELECT rowid FROM {q(pc.table)} WHERE {q(pc.column)} = ?", (path,)).fetchone()
+            if row and row[0] not in moving:
+                raise MoveError(f"the Mixxx database already has an entry for '{path}' "
+                                f"({pc.table} row {row[0]}); refusing to create a duplicate")
+
+    track_files = [u.new["location"] for u in updates
+                   if u.table == "track_locations" and os.path.lexists(u.old["location"])]
+    return Plan(target, updates, track_files)
+
+
+# --------------------------------------------------------------------------
+# Disk operations
+# --------------------------------------------------------------------------
+
+def _rename(a, b):
+    os.rename(a, b)
+
+
+def remove_entry(path):
+    if is_real_dir(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def copy_entry(src, dst):
+    if is_real_dir(src):
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def same_entry(a, b):
+    sa, sb = os.lstat(a), os.lstat(b)
+    if stat.S_IFMT(sa.st_mode) != stat.S_IFMT(sb.st_mode):
+        raise OSError(f"copy of '{a}' has the wrong type")
+    if stat.S_ISREG(sa.st_mode) and sa.st_size != sb.st_size:
+        raise OSError(f"copy of '{a}' is {sb.st_size} bytes, expected {sa.st_size}")
+
+
+def verify_copy(src, dst):
+    same_entry(src, dst)
+    if is_real_dir(src):
+        for root, dirs, files in os.walk(src):
+            rel = os.path.relpath(root, src)
+            for name in dirs + files:
+                same_entry(os.path.join(root, name), os.path.join(dst, rel, name))
+
+
+_FSYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EACCES}
+
+
+def _fsync(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if is_real_dir(path) else 0))
+    except OSError as e:
+        if e.errno in _FSYNC_UNSUPPORTED:
+            return  # e.g. directories on some FUSE/vfat mounts
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in _FSYNC_UNSUPPORTED:
+            raise
+    finally:
+        os.close(fd)
+
+
+def flush_to_disk(plan, mode):
+    """Make the move durable before the DB commit says it happened."""
+    if mode == "copy":
+        if is_real_dir(plan.dst):
+            for root, dirs, files in os.walk(plan.dst, topdown=False):
+                for name in files:
+                    if not os.path.islink(os.path.join(root, name)):
+                        _fsync(os.path.join(root, name))
+                _fsync(root)
+        elif not os.path.islink(plan.dst):
+            _fsync(plan.dst)
+    for parent in dict.fromkeys((os.path.dirname(plan.dst), os.path.dirname(plan.src))):
+        _fsync(parent)
+
+
+DEFERRED_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+@contextlib.contextmanager
+def signals_deferred():
+    """Hold back Ctrl-C/kill/hangup while a move is half done; they take
+    effect as soon as the move is complete (or fully undone)."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, DEFERRED_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def aside_name(dst):
+    """An unused name next to dst to park an overwritten destination under."""
+    while True:
+        path = os.path.join(os.path.dirname(dst), f".mixxxmv-replaced-{secrets.token_hex(8)}")
+        if not os.path.lexists(path):
+            return path
+
+
+def move_on_disk(src, dst):
+    """Move src to dst. Returns "rename", or "copy" if it had to copy across
+    filesystems (the original is then still in place)."""
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "destination already exists", dst)
+    try:
+        _rename(src, dst)
+        return "rename"
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    try:
+        copy_entry(src, dst)
+        verify_copy(src, dst)
+    except BaseException:
+        if os.path.lexists(dst):
+            try:
+                remove_entry(dst)
+            except OSError as e:
+                err(f"warning: could not remove partial copy '{dst}': {e}")
+        raise
+    return "copy"
+
+
+def check_disk(plan, mode):
+    problems = []
+    if not os.path.lexists(plan.dst):
+        problems.append(f"'{plan.dst}' does not exist after the move")
+    if mode == "rename" and os.path.lexists(plan.src):
+        problems.append(f"'{plan.src}' still exists after the move")
+    missing = [p for p in plan.track_files if not os.path.lexists(p)]
+    if missing:
+        problems.append(f"{len(missing)} track(s) missing after the move, e.g. '{missing[0]}'")
+    return problems
+
+
+def undo_disk(plan, mode, aside):
+    # 1. Put the source back.
+    if not os.path.lexists(plan.src):
+        if not os.path.lexists(plan.dst):
+            raise OSError(f"neither '{plan.src}' nor '{plan.dst}' exists")
+        _rename(plan.dst, plan.src)
+    elif mode == "copy" and os.path.lexists(plan.dst):
+        remove_entry(plan.dst)  # just our copy; the original is untouched
+    # 2. Put an overwritten destination back.
+    if aside and os.path.lexists(aside):
+        if os.path.lexists(plan.dst):
+            raise OSError(f"cannot restore '{plan.dst}' from '{aside}': something is in the way")
+        _rename(aside, plan.dst)
+    for parent in dict.fromkeys((os.path.dirname(plan.dst), os.path.dirname(plan.src))):
+        try:
+            _fsync(parent)
+        except OSError:
+            pass  # the file is back; flushing that is best effort
+    # 3. Check.
+    if not os.path.lexists(plan.src):
+        raise OSError(f"'{plan.src}' was not restored")
+    if os.path.lexists(plan.dst) != plan.target.replace:
+        raise OSError(f"'{plan.dst}' was not restored")
+
+
+# --------------------------------------------------------------------------
+# One source, start to finish
+# --------------------------------------------------------------------------
+
+def undo(ctx, plan, mode, aside):
+    failures = []
+    try:
+        rollback(ctx.conn)
+    except Exception as e:
+        failures.append(f"DB rollback failed: {e}")
+    try:
+        undo_disk(plan, mode, aside)
+    except Exception as e:
+        failures.append(f"could not move '{plan.dst}' back to '{plan.src}': {e}")
+        if aside and os.path.lexists(aside):
+            failures.append(f"the file that was being overwritten is safe at '{aside}'")
+    try:
+        if check_db_fresh(ctx.db_path, plan.updates, "old"):
+            # The new paths were committed: write the old ones back.
+            ctx.conn.execute("BEGIN IMMEDIATE")
+            try:
+                apply_updates(ctx.conn, plan.updates, "old")
+                _commit(ctx.conn)
+            except BaseException:
+                rollback(ctx.conn)
+                raise
+            problems = check_db_fresh(ctx.db_path, plan.updates, "old")
+            if problems:
+                raise MoveError(summarise(problems))
+    except Exception as e:
+        failures.append(f"could not restore the database entries: {e}")
+    if failures:
+        raise InconsistentState(summarise(failures, 10))
+
+
+def process_one(ctx, src_arg, dest_arg, into_dir):
+    """Move one source. Returns True if moved, False if the user declined.
+    Raises MoveError (nothing changed) or InconsistentState."""
+    conn = ctx.conn
+    target = resolve(src_arg, dest_arg, into_dir, ctx.db_path)
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error as e:
+        raise MoveError(f"cannot lock the database: {e}") from e
+
+    try:
+        plan = build_plan(conn, ctx, target)
+        counts = table_counts(conn)
+        if target.replace and not confirm_overwrite(target):
+            rollback(conn)
+            return False
+        apply_updates(conn, plan.updates, "new")
+        problems = check_db(conn, plan.updates, "new", counts)
+        if problems:
+            raise MoveError(f"database update did not apply as expected: {summarise(problems)}")
+    except BaseException as e:
+        rollback(conn)
+        if isinstance(e, (MoveError, KeyboardInterrupt, SystemExit)):
+            raise
+        raise MoveError(f"cannot move '{src_arg}': {e}") from e
+
+    with signals_deferred():
+        mode = None
+        aside = aside_name(plan.dst) if target.replace else None
+        try:
+            if aside:
+                _rename(plan.dst, aside)  # park the file being overwritten; deleted only at the end
+            mode = move_on_disk(plan.src, plan.dst)
+            problems = check_disk(plan, mode)
+            if problems:
+                raise MoveError(summarise(problems))
+            flush_to_disk(plan, mode)
+            _commit(conn)
+            problems = check_db_fresh(ctx.db_path, plan.updates, "new", counts)
+            if problems:
+                raise MoveError(f"database verification failed after commit: {summarise(problems)}")
+        except BaseException as e:
+            undo(ctx, plan, mode, aside)  # raises InconsistentState if it can't
+            if isinstance(e, Exception):
+                raise MoveError(f"cannot move '{src_arg}' to '{target.shown}': {e} "
+                                f"(nothing was changed)") from e
+            raise
+
+        leftovers = ([(aside, "the overwritten file")] if aside else []) + \
+                    ([(plan.src, "the original after copying it")] if mode == "copy" else [])
+        for path, what in leftovers:
+            try:
+                remove_entry(path)
+            except OSError as e:
+                err(f"warning: moved '{src_arg}' to '{target.shown}', but could not remove "
+                    f"{what}, '{path}': {e}. Delete it yourself.")
+    return True
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="mixxxmv",
+        usage="%(prog)s SOURCE DEST\n"
+              "       %(prog)s SOURCE... DIRECTORY\n"
+              "       %(prog)s -t DIRECTORY SOURCE...",
+        description="Move/rename files and directories like 'mv -i', keeping the Mixxx library "
+                    "database (cue points, BPM, playlists, crates...) pointing at them.")
+    parser.add_argument("paths", nargs="+", metavar="PATH", help=argparse.SUPPRESS)
+    parser.add_argument("-t", "--target-directory", metavar="DIRECTORY",
+                        help="move all SOURCE arguments into DIRECTORY")
+    parser.add_argument("--db-path", help="path to mixxxdb.sqlite (default: %s)" % DEFAULT_DB_PATHS[0])
+    args = parser.parse_args(argv)
+
+    if args.target_directory is not None:
+        sources, dest, into_dir = args.paths, args.target_directory, True
+    else:
+        if len(args.paths) < 2:
+            parser.error(f"missing destination file operand after '{args.paths[0]}'")
+        sources, dest = args.paths[:-1], args.paths[-1]
+        into_dir = len(sources) > 1
+    return args, sources, dest, into_dir
+
+
+def main(argv=None):
+    args, sources, dest, into_dir = parse_args(argv)
+
+    if into_dir and not os.path.isdir(dest):
+        if os.path.lexists(dest):
+            err(f"target '{dest}' is not a directory")
+        else:
+            err(f"target '{dest}': No such file or directory")
+        return EXIT_FAILED
+
+    if mixxx_is_running():
+        err("Mixxx is running. Close it first, or it will overwrite the changes.")
+        return EXIT_FAILED
+
+    db_path = os.path.abspath(os.path.expanduser(args.db_path or default_db_path()))
+    if not os.path.isfile(db_path):
+        err(f"database not found at '{db_path}' (use --db-path)")
+        return EXIT_FAILED
+
+    try:
+        conn = open_db(db_path)
+    except sqlite3.Error as e:
+        err(f"cannot open database '{db_path}': {e}")
+        return EXIT_FAILED
+
+    try:
+        try:
+            columns = check_database(conn)
+            aliases = symlink_aliases(conn, columns)
+            backup_path = backup_db(conn, db_path)
+        except (sqlite3.Error, OSError, MoveError) as e:
+            err(f"{db_path}: {e}")
+            return EXIT_FAILED
+
+        ctx = Context(conn, db_path, columns, aliases, backup_path)
+        status = EXIT_OK
+        for src_arg in sources:
+            try:
+                if not process_one(ctx, src_arg, dest, into_dir):
+                    status = EXIT_FAILED  # declined to overwrite, like mv -i
+            except MoveError as e:
+                err(str(e))
+                status = EXIT_FAILED
+            except InconsistentState as e:
+                err(f"CRITICAL: a move failed AND undoing it failed: {e}")
+                err(f"The disk and the database may disagree about '{src_arg}'. Stopping now.")
+                err(f"A backup of the database from before this run is at '{backup_path}'.")
+                return EXIT_INCONSISTENT
+        return status
+    except KeyboardInterrupt:
+        err("interrupted")
+        return EXIT_INTERRUPTED
+    finally:
+        conn.close()
+
+
+_received_signal = None
+
+
+def _on_signal(signum, frame):
+    global _received_signal
+    _received_signal = signum
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
-    main()
+    for _sig in DEFERRED_SIGNALS:
+        signal.signal(_sig, _on_signal)
+    _code = main()
+    if _code == EXIT_INTERRUPTED and _received_signal:
+        # Die from the signal itself, so a calling shell loop stops too.
+        sys.stderr.flush()
+        signal.signal(_received_signal, signal.SIG_DFL)
+        os.kill(os.getpid(), _received_signal)
+    sys.exit(_code)
