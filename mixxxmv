@@ -20,19 +20,17 @@ Safety model - every SOURCE argument is handled as one all-or-nothing unit:
              (not deleted).  Then rename on disk (or copy + verify when crossing
              filesystems; the original is only deleted once everything else
              has succeeded).
-  4. Commit, then re-read the DB through a *fresh* connection and check every
-             changed row and the row count of every table.
+  4. Commit, check that exactly the planned rows were changed, and re-read
+             the DB through a *fresh* connection to check every changed row.
   5. Undo:   if anything in 2-4 fails, the DB is rolled back / reverted, the
              file is moved back to where it was and an overwritten destination
              is put back.  If even that fails, mixxxmv stops immediately, says
              exactly what state things are in, and exits with status 2.
-
-A backup of the database is taken (<db>.bak) before anything is changed.
 """
 
 import sys
 
-if sys.version_info < (3, 7):  # sqlite3 Connection.backup() arrived in 3.7
+if sys.version_info < (3, 7):  # oldest version the tests run on
     sys.exit("mixxxmv: needs Python 3.7 or newer")
 
 if not sys.platform.startswith("linux"):
@@ -124,7 +122,7 @@ class Context(NamedTuple):
     db_path: str
     columns: List[PathColumn]
     aliases: List[tuple]
-    backup_path: str
+    covers: Dict[int, str]  # library rowid -> absolute cover art path
 
 
 def err(msg):
@@ -174,9 +172,7 @@ def q(name):
 def open_db(db_path):
     # mode=rw: never silently create an empty database.
     uri = "file:" + urllib.parse.quote(db_path) + "?mode=rw"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=DB_TIMEOUT)
-    conn.execute("PRAGMA synchronous = FULL")  # COMMIT returns only once it is on disk
-    return conn
+    return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=DB_TIMEOUT)
 
 
 def column_names(conn, table):
@@ -184,32 +180,19 @@ def column_names(conn, table):
 
 
 def check_database(conn):
-    """Sanity-check the DB; return the path columns present in it."""
-    result = conn.execute("PRAGMA quick_check").fetchone()[0]
-    if result != "ok":
-        raise MoveError(f"database failed its integrity check ({result}); not touching it")
+    """Check it is a Mixxx DB; return the path columns present in it."""
     if not {"location", "filename", "directory"} <= column_names(conn, "track_locations"):
         raise MoveError("this does not look like a Mixxx library database (no track_locations table)")
     return [pc for pc in PATH_COLUMNS if pc.column in column_names(conn, pc.table)]
 
 
-def backup_db(conn, db_path):
-    backup_path = db_path + ".bak"
-    tmp_path = backup_path + ".tmp"
-    if os.path.lexists(tmp_path):
-        os.remove(tmp_path)
-    dest = sqlite3.connect(tmp_path)
-    try:
-        conn.backup(dest)
-    finally:
-        dest.close()
-    os.replace(tmp_path, backup_path)  # never leave a half-written backup behind
-    return backup_path
-
-
-def table_counts(conn):
-    tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-    return {t: conn.execute(f"SELECT COUNT(*) FROM {q(t)}").fetchone()[0] for t in tables}
+def load_covers(conn, columns):
+    """Absolute cover art paths, read once per run: coverart_location has no
+    index, so searching it for every file would scan the whole library table."""
+    if not any(pc.table == "library" for pc in columns):
+        return {}
+    return dict(conn.execute("SELECT rowid, coverart_location FROM library"
+                             " WHERE substr(coverart_location, 1, 1) = '/'"))
 
 
 def managed_values(pc, path):
@@ -221,13 +204,22 @@ def managed_values(pc, path):
     return {pc.column: path}
 
 
-def find_rows(conn, pc, base, is_dir):
+def find_rows(conn, pc, base, is_dir, covers=None):
     """Rows whose path column is `base` or (for directories) lies beneath it."""
     cols = list(managed_values(pc, ""))
     select = f"SELECT rowid, {', '.join(q(c) for c in cols)} FROM {q(pc.table)}"
-    if is_dir:
+    prefix = base.rstrip(os.sep) + os.sep
+
+    def matches(path):
+        return path == base or (is_dir and path.startswith(prefix))
+
+    if pc.table == "library" and covers is not None:
+        # Pick candidates from the per-run list, then read them back from the DB.
+        found = (conn.execute(f"{select} WHERE rowid = ?", (rowid,)).fetchone()
+                 for rowid, path in list(covers.items()) if matches(path))
+        rows = [row for row in found if row and isinstance(row[1], str) and matches(row[1])]
+    elif is_dir:
         # substr() rather than LIKE: LIKE is case-insensitive and treats % and _ as wildcards.
-        prefix = base.rstrip(os.sep) + os.sep
         rows = conn.execute(f"{select} WHERE {q(pc.column)} = ? OR substr({q(pc.column)}, 1, ?) = ?",
                             (base, len(prefix), prefix))
     else:
@@ -246,7 +238,7 @@ def apply_updates(conn, updates, which):
             raise MoveError(f"updating {u.table} row {u.rowid} changed {cur.rowcount} rows")
 
 
-def check_db(conn, updates, which, counts=None):
+def check_db(conn, updates, which):
     """Return a list of ways the DB differs from what we expect."""
     problems = []
     for u in updates:
@@ -258,20 +250,22 @@ def check_db(conn, updates, which, counts=None):
             problems.append(f"{u.table} row {u.rowid} has disappeared")
         elif dict(zip(cols, row)) != expected:
             problems.append(f"{u.table} row {u.rowid} is {dict(zip(cols, row))}, expected {expected}")
-    if counts is not None:
-        now = table_counts(conn)
-        if now != counts:
-            changed = {t: (counts.get(t), now.get(t)) for t in set(counts) | set(now)
-                       if counts.get(t) != now.get(t)}
-            problems.append(f"table row counts changed (before, after): {changed}")
     return problems
 
 
-def check_db_fresh(db_path, updates, which, counts=None):
+def check_changes(conn, changes_before, updates):
+    """Only our UPDATEs may have touched the DB: no other row changed, added or deleted."""
+    changed = conn.total_changes - changes_before
+    if changed != len(updates):
+        return [f"{changed} database rows were changed, expected exactly {len(updates)}"]
+    return []
+
+
+def check_db_fresh(db_path, updates, which):
     """check_db() through a brand-new connection, i.e. what is really on disk."""
     conn = open_db(db_path)
     try:
-        return check_db(conn, updates, which, counts)
+        return check_db(conn, updates, which)
     finally:
         conn.close()
 
@@ -403,7 +397,7 @@ def build_plan(conn, ctx, target):
     for pc in ctx.columns:
         seen = set()
         for old_base, new_base in forms:
-            for rowid, old in find_rows(conn, pc, old_base, is_dir):
+            for rowid, old in find_rows(conn, pc, old_base, is_dir, ctx.covers):
                 if rowid in seen:
                     continue
                 seen.add(rowid)
@@ -466,40 +460,6 @@ def verify_copy(src, dst):
             rel = os.path.relpath(root, src)
             for name in dirs + files:
                 same_entry(os.path.join(root, name), os.path.join(dst, rel, name))
-
-
-_FSYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EACCES}
-
-
-def _fsync(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if is_real_dir(path) else 0))
-    except OSError as e:
-        if e.errno in _FSYNC_UNSUPPORTED:
-            return  # e.g. directories on some FUSE/vfat mounts
-        raise
-    try:
-        os.fsync(fd)
-    except OSError as e:
-        if e.errno not in _FSYNC_UNSUPPORTED:
-            raise
-    finally:
-        os.close(fd)
-
-
-def flush_to_disk(plan, mode):
-    """Make the move durable before the DB commit says it happened."""
-    if mode == "copy":
-        if is_real_dir(plan.dst):
-            for root, dirs, files in os.walk(plan.dst, topdown=False):
-                for name in files:
-                    if not os.path.islink(os.path.join(root, name)):
-                        _fsync(os.path.join(root, name))
-                _fsync(root)
-        elif not os.path.islink(plan.dst):
-            _fsync(plan.dst)
-    for parent in dict.fromkeys((os.path.dirname(plan.dst), os.path.dirname(plan.src))):
-        _fsync(parent)
 
 
 DEFERRED_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
@@ -576,11 +536,6 @@ def undo_disk(plan, mode, aside):
         if os.path.lexists(plan.dst):
             raise OSError(f"cannot restore '{plan.dst}' from '{aside}': something is in the way")
         _rename(aside, plan.dst)
-    for parent in dict.fromkeys((os.path.dirname(plan.dst), os.path.dirname(plan.src))):
-        try:
-            _fsync(parent)
-        except OSError:
-            pass  # the file is back; flushing that is best effort
     # 3. Check.
     if not os.path.lexists(plan.src):
         raise OSError(f"'{plan.src}' was not restored")
@@ -635,13 +590,13 @@ def process_one(ctx, src_arg, dest_arg, into_dir):
         raise MoveError(f"cannot lock the database: {e}") from e
 
     try:
+        changes_before = conn.total_changes
         plan = build_plan(conn, ctx, target)
-        counts = table_counts(conn)
         if target.replace and not confirm_overwrite(target):
             rollback(conn)
             return False
         apply_updates(conn, plan.updates, "new")
-        problems = check_db(conn, plan.updates, "new", counts)
+        problems = check_changes(conn, changes_before, plan.updates) + check_db(conn, plan.updates, "new")
         if problems:
             raise MoveError(f"database update did not apply as expected: {summarise(problems)}")
     except BaseException as e:
@@ -660,9 +615,9 @@ def process_one(ctx, src_arg, dest_arg, into_dir):
             problems = check_disk(plan, mode)
             if problems:
                 raise MoveError(summarise(problems))
-            flush_to_disk(plan, mode)
             _commit(conn)
-            problems = check_db_fresh(ctx.db_path, plan.updates, "new", counts)
+            problems = (check_changes(conn, changes_before, plan.updates)
+                        + check_db_fresh(ctx.db_path, plan.updates, "new"))
             if problems:
                 raise MoveError(f"database verification failed after commit: {summarise(problems)}")
         except BaseException as e:
@@ -672,6 +627,7 @@ def process_one(ctx, src_arg, dest_arg, into_dir):
                                 f"(nothing was changed)") from e
             raise
 
+        ctx.covers.update((u.rowid, u.new["coverart_location"]) for u in plan.updates if u.table == "library")
         leftovers = ([(aside, "the overwritten file")] if aside else []) + \
                     ([(plan.src, "the original after copying it")] if mode == "copy" else [])
         for path, what in leftovers:
@@ -740,12 +696,12 @@ def main(argv=None):
         try:
             columns = check_database(conn)
             aliases = symlink_aliases(conn, columns)
-            backup_path = backup_db(conn, db_path)
+            covers = load_covers(conn, columns)
         except (sqlite3.Error, OSError, MoveError) as e:
             err(f"{db_path}: {e}")
             return EXIT_FAILED
 
-        ctx = Context(conn, db_path, columns, aliases, backup_path)
+        ctx = Context(conn, db_path, columns, aliases, covers)
         status = EXIT_OK
         for src_arg in sources:
             try:
@@ -757,7 +713,6 @@ def main(argv=None):
             except InconsistentState as e:
                 err(f"CRITICAL: a move failed AND undoing it failed: {e}")
                 err(f"The disk and the database may disagree about '{src_arg}'. Stopping now.")
-                err(f"A backup of the database from before this run is at '{backup_path}'.")
                 return EXIT_INCONSISTENT
         return status
     except KeyboardInterrupt:

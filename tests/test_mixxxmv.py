@@ -767,6 +767,28 @@ class DirectoryMoves(Base):
         code = self.run_mv(star, self.music / "moved")
         self.assertMoved(code, before, {star: self.music / "moved"})
 
+    def test_cover_art_file_moved_on_its_own(self):
+        cover = self.track("album/folder.jpg", in_db=False)
+        self.track("album/a.mp3", cover=str(cover))
+        self.track("album/b.mp3", cover=str(cover))
+        (self.music / "art").mkdir()
+        before = self.snapshot()
+        code = self.run_mv(cover, self.music / "art")
+        self.assertMoved(code, before, {cover: self.music / "art/folder.jpg"})
+
+    def test_cover_art_followed_across_sources_in_one_call(self):
+        """mixxxmv album d1/album/folder.jpg d1: the cover moves twice in one run,
+        so the per-run list of cover paths must be kept up to date."""
+        cover = self.track("album/folder.jpg", in_db=False)
+        self.track("album/a.mp3", cover=str(cover))
+        (self.music / "d1").mkdir()
+        before = self.snapshot()
+        with mock.patch.object(mixxxmv, "load_covers", wraps=mixxxmv.load_covers) as loads:
+            code = self.run_mv("album", "d1/album/folder.jpg", "d1")
+        self.assertEqual(1, loads.call_count)
+        self.assertMoved(code, before, {cover: self.music / "d1/folder.jpg",
+                                        self.music / "album": self.music / "d1/album"})
+
     def test_symlinks_inside_directory_are_kept(self):
         self.make_album()
         (self.music / "album/link.mp3").symlink_to("01.mp3")
@@ -908,10 +930,10 @@ class FaultInjection(Base):
         before = self.snapshot()
         real_check = mixxxmv.check_db_fresh
 
-        def failing_check(db_path, updates, which, counts=None):
+        def failing_check(db_path, updates, which):
             if which == "new":
                 return ["simulated mismatch"]
-            return real_check(db_path, updates, which, counts)
+            return real_check(db_path, updates, which)
 
         with mock.patch.object(mixxxmv, "check_db_fresh", failing_check):
             self.assertUnchanged(self.run_mv("album", "renamed"), before)
@@ -930,7 +952,7 @@ class FaultInjection(Base):
         with mock.patch.object(mixxxmv, "_commit", lossy_commit):
             code = self.run_mv(a, self.music / "b.mp3")
         self.assertEqual(1, code)
-        self.assertIn("row counts changed", self.err)
+        self.assertIn("2 database rows were changed, expected exactly 1", self.err)
         self.assertTrue(a.exists())
         self.assertFalse((self.music / "b.mp3").exists())
         self.assertEqual([(str(a),)], self.sql("SELECT location FROM track_locations WHERE id = 1"))
@@ -993,7 +1015,6 @@ class FaultInjection(Base):
             code = self.run_mv(a, b, self.music / "dest")
         self.assertEqual(2, code)
         self.assertIn("CRITICAL", self.err)
-        self.assertIn(str(self.db) + ".bak", self.err)
         # b was never attempted
         self.assertTrue(b.exists())
         self.assertEqual(1, len(calls) - 1)
@@ -1013,13 +1034,13 @@ class FaultInjection(Base):
 
 
 class Ordering(Base):
-    """Exit status 0 only after the move is on disk, the DB is committed, and
+    """Exit status 0 only after the move is done, the DB is committed, and
     the commit has been re-read and verified."""
 
     def test_order_of_operations(self):
         a = self.track("a.mp3")
         log = []
-        real = {n: getattr(mixxxmv, n) for n in ("move_on_disk", "flush_to_disk", "_commit", "check_db_fresh")}
+        real = {n: getattr(mixxxmv, n) for n in ("move_on_disk", "_commit", "check_db_fresh")}
 
         def spy(name):
             def wrapper(*args, **kwargs):
@@ -1032,40 +1053,7 @@ class Ordering(Base):
                 stack.enter_context(mock.patch.object(mixxxmv, name, spy(name)))
             code = self.run_mv(a, self.music / "b.mp3")
         self.assertEqual(0, code)
-        self.assertEqual(["move_on_disk", "flush_to_disk", "_commit", "check_db_fresh"], log)
-
-    def test_database_is_durably_synchronous(self):
-        conn = mixxxmv.open_db(str(self.db))
-        try:
-            self.assertEqual(2, conn.execute("PRAGMA synchronous").fetchone()[0])  # FULL
-        finally:
-            conn.close()
-
-    def test_copied_files_are_fsynced_before_commit(self):
-        self.track("album/a.mp3")
-        self.track("album/sub/b.mp3")
-        synced, log = [], []
-        real_fsync, real_commit = mixxxmv._fsync, mixxxmv._commit
-
-        def fsync(path):
-            synced.append(path)
-            real_fsync(path)
-
-        def commit(conn):
-            log.append(set(synced))
-            real_commit(conn)
-
-        with mock.patch.object(mixxxmv, "_rename", side_effect=OSError(errno.EXDEV, "cross-device")), \
-                mock.patch.object(mixxxmv, "_fsync", fsync), mock.patch.object(mixxxmv, "_commit", commit):
-            self.assertEqual(0, self.run_mv("album", self.tmp))
-        new = self.tmp / "album"
-        self.assertLessEqual({str(new / "a.mp3"), str(new / "sub/b.mp3"), str(new), str(self.tmp)}, log[0])
-
-    def test_fsync_failure_undoes_the_move(self):
-        a = self.track("a.mp3")
-        before = self.snapshot()
-        with mock.patch.object(mixxxmv, "_fsync", side_effect=OSError(errno.EIO, "Input/output error")):
-            self.assertUnchanged(self.run_mv(a, self.music / "b.mp3"), before)
+        self.assertEqual(["move_on_disk", "_commit", "check_db_fresh"], log)
 
     def test_signals_are_held_back_while_a_move_is_half_done(self):
         got_through = False
@@ -1251,15 +1239,25 @@ class CrossFilesystem(Base):
 # ============================================================================
 
 class Database(Base):
-    def test_backup_is_taken_before_changes(self):
+    def test_no_backup_or_other_files_are_written(self):
         a = self.track("a.mp3")
-        db_before = self.db_snapshot()
         self.assertEqual(0, self.run_mv(a, self.music / "b.mp3"))
-        db_path, self.db = self.db, Path(str(self.db) + ".bak")
-        try:
-            self.assertEqual(db_before, self.db_snapshot())
-        finally:
-            self.db = db_path
+        self.assertEqual(["mixxxdb.sqlite"], os.listdir(self.db.parent))
+
+    def test_extra_rows_changed_inside_the_transaction_are_detected(self):
+        a = self.track("a.mp3")
+        self.track("other.mp3")
+        before = self.snapshot()
+        real_apply = mixxxmv.apply_updates
+
+        def apply_and_more(conn, updates, which):
+            real_apply(conn, updates, which)
+            if which == "new":
+                conn.execute("UPDATE library SET bpm = 1 WHERE id = 2")
+
+        with mock.patch.object(mixxxmv, "apply_updates", apply_and_more):
+            self.assertUnchanged(self.run_mv(a, self.music / "b.mp3"), before)
+        self.assertIn("rows were changed, expected exactly 1", self.err)
 
     def test_wal_mode_database(self):
         conn = sqlite3.connect(self.db)

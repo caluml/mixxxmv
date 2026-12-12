@@ -42,7 +42,6 @@ for f in *.mp3; do mixxxmv "$f" /some/path; done
 
 A few things to know about loops:
 * Ctrl-C stops the whole loop, not just the current file.
-* Each run overwrites `mixxxdb.sqlite.bak`, so after a loop the backup only goes back to before the last file.
 * In a `... | while read f` loop, an overwrite prompt reads its answer from the pipe, just as `mv -i` does.
 
 ### When the destination is already used
@@ -67,10 +66,12 @@ Each source is moved as one all-or-nothing step:
 1. **Check first.** Before touching anything, it checks for problems such as an existing Mixxx entry at the destination, or moving a directory into itself.
 2. **Update the database** inside an exclusive transaction, and check the update worked.
 3. **Move the file.** A destination being overwritten is first renamed aside, not deleted. Across filesystems it copies, checks the copy, and only deletes the original once everything else has worked.
-4. **Commit and verify.** It re-reads the database through a fresh connection and checks every changed row, plus the row count of every table.
+4. **Commit and verify.** It checks that exactly the planned rows were changed, and nothing else was. Then it re-reads the database through a fresh connection and checks every changed row.
 5. **Undo on failure.** If anything goes wrong in steps 2–4, it rolls the database back, moves the file back where it was, and restores any file it was overwriting.
 
-If even the undo fails, `mixxxmv` stops at once, says what state things are in (including where an overwritten file was parked), and exits with status 2. A backup of the database is written to `mixxxdb.sqlite.bak` before every run.
+If even the undo fails, `mixxxmv` stops at once, says what state things are in (including where an overwritten file was parked), and exits with status 2.
+
+`mixxxmv` doesn't back up your database; it relies on these transactions. If you want a backup, copy `mixxxdb.sqlite` yourself while Mixxx is closed.
 
 Exit status (as `mv`): `0` everything moved, `1` some sources were not moved (each was left untouched, including ones you said no to). Plus: `2` needs manual attention, `130` interrupted (the move in progress was undone).
 
